@@ -15,6 +15,7 @@ if [ "$OPENCODE_CHANNEL" != latest ]; then
   for target in linux-arm64 linux-x64 darwin-arm64 windows-arm64 windows-x64; do expected="$expected @opencode/cli-node-$target"; done
 fi
 
+shopt -s nullglob
 if ! dry_run; then
   # Fetch the Sigstore trusted root once before fanning out: parallel `gh attestation verify`
   # processes on a cold runner otherwise race on gh's shared local TUF cache and fail with
@@ -36,19 +37,19 @@ if ! dry_run; then
     done
   }
   pids=()
-  for file in "$npm_dir"/*.tgz; do
-    verify_attestation "$file" &
-    pids+=("$!")
-    if [ "${#pids[@]}" -ge 8 ]; then
-      for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || die "Attestation verification failed"; done
-      pids=()
-    fi
+  for dir in "$npm_dir" "$@"; do
+    for file in "$dir"/*.tgz; do
+      verify_attestation "$file" &
+      pids+=("$!")
+      if [ "${#pids[@]}" -ge 8 ]; then
+        for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || die "Attestation verification failed"; done
+        pids=()
+      fi
+    done
   done
   for pid in ${pids[@]+"${pids[@]}"}; do wait "$pid" || die "Attestation verification failed"; done
   rm -f "$trusted_root"
 fi
-
-shopt -s nullglob
 files=()
 for dir in "$@"; do files+=("$dir"/*.tgz); done
 files+=("$npm_dir"/*.tgz)
@@ -98,13 +99,17 @@ flags=(--tag "$OPENCODE_NPM_TAG" --access public --ignore-scripts)
 if dry_run; then flags+=(--dry-run); else flags+=(--provenance); fi
 
 publish_one() {
-  local name=$1 file=$2 work
+  local name=$1 file=$2 work local_integrity remote_integrity
   work=$(mktemp -d) || die "Failed to create temporary directory for $name"
+  local_integrity="sha512-$(openssl dgst -sha512 -binary "$file" | base64 | tr -d '\r\n')"
   (
     trap 'rm -rf "$work"' EXIT
     cd "$work"
-    if ! dry_run && npm view "$name@$OPENCODE_VERSION" version > /dev/null 2>&1; then
-      echo "already published $name@$OPENCODE_VERSION"
+    if ! dry_run && npm view --prefer-online "$name@$OPENCODE_VERSION" version > /dev/null 2>&1; then
+      remote_integrity=$(npm view --prefer-online "$name@$OPENCODE_VERSION" dist.integrity 2>/dev/null | tr -d ' \t\r\n')
+      [ "$remote_integrity" = "$local_integrity" ] ||
+        die "$name@$OPENCODE_VERSION already published with mismatched integrity (remote=${remote_integrity:-missing}, local=$local_integrity)"
+      echo "already published $name@$OPENCODE_VERSION (integrity verified)"
       exit 0
     fi
     npm publish "$file" --cache "$work/cache" ${flags[@]+"${flags[@]}"}
